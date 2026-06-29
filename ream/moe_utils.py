@@ -62,14 +62,22 @@ def get_moe_input(
         position_ids = cache_position.unsqueeze(0)
 
     mask_function = create_causal_mask if getattr(model.model.config, 'sliding_window', None) is None else create_sliding_window_causal_mask
-    causal_mask = mask_function(
+    # transformers>=5 renamed input_embeds->inputs_embeds and dropped cache_position from this API
+    import inspect as _inspect
+    _mask_params = _inspect.signature(mask_function).parameters
+    _mask_kwargs = dict(
         config=model.model.config,
-        input_embeds=inputs_embeds,
         attention_mask=attention_mask,
-        cache_position=cache_position,
         past_key_values=past_key_values,
         position_ids=position_ids,
     )
+    if 'inputs_embeds' in _mask_params:
+        _mask_kwargs['inputs_embeds'] = inputs_embeds
+    else:
+        _mask_kwargs['input_embeds'] = inputs_embeds
+    if 'cache_position' in _mask_params:
+        _mask_kwargs['cache_position'] = cache_position
+    causal_mask = mask_function(**_mask_kwargs)
     hidden_states = inputs_embeds
 
     # create position embeddings to be shared across the decoder layers

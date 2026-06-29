@@ -17,8 +17,14 @@ import time
 import os
 import torch
 import torch.backends.cudnn as cudnn
-import lm_eval
-import vllm
+try:
+    import lm_eval
+except ImportError:
+    lm_eval = None
+try:
+    import vllm
+except ImportError:
+    vllm = None
 import transformers
 import datasets
 import numpy as np
@@ -37,8 +43,8 @@ def init_config(mode='eval', parser=None, verbose=True):
 
     env['hostname'] = platform.node()
     env['torch'] = torch.__version__
-    env['lm_eval'] = lm_eval.__version__
-    env['vllm'] = vllm.__version__
+    env['lm_eval'] = lm_eval.__version__ if lm_eval is not None else 'not installed'
+    env['vllm'] = vllm.__version__ if vllm is not None else 'not installed'
     env['transformers'] = transformers.__version__
     env['datasets'] = datasets.__version__
     env['numpy'] = np.__version__

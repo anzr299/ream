@@ -41,7 +41,11 @@ def create_batch(tokenizer, dataset, batch_size, seq_len, seed=42):
     min_seq_len_dset = int(0.9 * seq_len)  # use longer sequences for better expert freq calculation
     print('min_seq_len_dset', min_seq_len_dset)
     if dataset == 'c4':
-        dset = load_dataset(C4_LOCATION, split='validation', streaming=True)
+        if os.path.exists(C4_LOCATION):
+            dset = load_dataset(C4_LOCATION, split='validation', streaming=True)
+        else:
+            # stream from the Hub when no local C4 mirror is present
+            dset = load_dataset('allenai/c4', 'en', split='validation', streaming=True)
         dset = dset.shuffle(seed=seed)
         batch = {'input_ids': [], 'attention_mask': []}
         for example in dset:

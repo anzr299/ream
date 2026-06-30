@@ -100,6 +100,16 @@ if __name__ == '__main__':
         default=None,
         type=str,
         help='path to the safe tensors file where MTP weights are stored')
+    parser.add_argument(
+        '--calibration_data_size',
+        default=3072,
+        type=int,
+        help='number of calibration sequences (REAM default 3072; backend models build these live)')
+    parser.add_argument(
+        '--calibration_data_seq_len',
+        default=512,
+        type=int,
+        help='calibration sequence length')
 
     args = init_config(mode='merge', parser=parser, verbose=True)
 
@@ -138,10 +148,13 @@ if __name__ == '__main__':
         if sfx in args.model.lower():
             tokenizer_name = sfx
             break
-    if tokenizer_name is None:
+    # Gemma (and other backend-handled archs) build calibration from the live tokenizer,
+    # so they do not need a bundled-batch tokenizer_name.
+    if tokenizer_name is None and 'gemma' not in args.model.lower():
         raise ValueError(f'model name {args.model} is not recognized or not supported')
 
     merger = Merger(model,
+                    tokenizer=tokenizer,
                     mtp_state_dict=mtp_state_dict,
                     merge_size=args.merge_size,
                     grouping=args.grouping,
@@ -154,7 +167,9 @@ if __name__ == '__main__':
                     group_size=args.group_size,
                     sequential=not args.no_sequential,
                     use_gate_output=not args.no_gate_output,
-                    gated_sim=not args.no_gated_sim)
+                    gated_sim=not args.no_gated_sim,
+                    calibration_data_size=args.calibration_data_size,
+                    calibration_data_seq_len=args.calibration_data_seq_len)
     model = merger.fit()
     print(f'Number of parameters after merging: {model.num_parameters()}')
 

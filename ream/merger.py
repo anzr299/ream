@@ -28,6 +28,7 @@ from data.calibration_data import print_seq_stats
 class Merger:
     def __init__(self,
                  model: nn.Module,
+                 tokenizer=None,
                  mtp_state_dict: dict = None,
                  merge_size: int = 96,
                  grouping: str = 'ream',
@@ -68,19 +69,32 @@ class Merger:
         :param verbose: verbose print
         """
         self.model = model
+        self.tokenizer = tokenizer
         self.mtp_state_dict = mtp_state_dict
         self.merge_size = merge_size
-        self.first_moe_layer = getattr(model.config, 'first_k_dense_replace', 0)  # e.g. for GLM models
-        first_moe = model.model.layers[self.first_moe_layer].mlp
-        if not hasattr(first_moe, 'top_k'):
-            for idx in range(self.first_moe_layer, len(model.model.layers)):
-                moe = model.model.layers[idx].mlp
-                moe.top_k = moe.gate.top_k
-                moe.num_experts = get_num_experts(moe)
+        self.device = 'cuda' if torch.cuda.is_available() else 'cpu'
 
-        self.top_k = first_moe.top_k
-        assert self.top_k == model.config.num_experts_per_tok, (self.top_k, model.config.num_experts_per_tok)
-        self.n_experts = get_num_experts(first_moe)
+        # Pick an architecture backend for models whose MoE block does not match the
+        # default Qwen/GLM layout (model.model.layers[i].mlp with one .gate + .experts).
+        from .backends import is_gemma_model, GemmaBackend
+        self.backend = GemmaBackend(self) if is_gemma_model(model) else None
+
+        if self.backend is not None:
+            self.first_moe_layer = 0
+            self.top_k = self.backend.top_k
+            self.n_experts = self.backend.n_experts
+        else:
+            self.first_moe_layer = getattr(model.config, 'first_k_dense_replace', 0)  # e.g. for GLM models
+            first_moe = model.model.layers[self.first_moe_layer].mlp
+            if not hasattr(first_moe, 'top_k'):
+                for idx in range(self.first_moe_layer, len(model.model.layers)):
+                    moe = model.model.layers[idx].mlp
+                    moe.top_k = moe.gate.top_k
+                    moe.num_experts = get_num_experts(moe)
+
+            self.top_k = first_moe.top_k
+            assert self.top_k == model.config.num_experts_per_tok, (self.top_k, model.config.num_experts_per_tok)
+            self.n_experts = get_num_experts(first_moe)
         self.grouping = grouping
         self.merging = merging
         self.saliency = saliency
@@ -96,13 +110,17 @@ class Merger:
         self.gated_sim = gated_sim
         self.verbose = verbose
 
-        self.device = 'cuda' if torch.cuda.is_available() else 'cpu'
-
         def get_batch_file(dset_):
             return (f'data/{dset_}_b{calibration_data_size}_'
                     f'seq{calibration_data_seq_len}_{tokenizer_name}_seed{seed}.pt')
 
-        if '+' in dataset:
+        if self.backend is not None:
+            # backend builds its own calibration batch with the model's live tokenizer
+            # (the bundled qwen3 .pt batches are wrong-tokenizer for other architectures)
+            assert self.tokenizer is not None, 'backend models require passing tokenizer=...'
+            batch = self.backend.build_calib(self.tokenizer, calibration_data_size,
+                                             calibration_data_seq_len, seed)
+        elif '+' in dataset:
             dsets = dataset.split('+')
             batch = {'input_ids': [], 'attention_mask': []}
             for dset, ratio in zip(dsets, self.mix_ratio):
@@ -146,6 +164,12 @@ class Merger:
               'attention_mask', batch['attention_mask'].shape,
               'attention mask sum', batch['attention_mask'].sum().item(), flush=True)
         self.batch = {k: v.to(self.device) for k, v in batch.items()}
+
+        if self.backend is not None:
+            # backend models: layers come from the backend, no MTP, no _layer_ind tagging
+            self.num_layers = len(self.backend.get_layers())
+            self.mtp_layer = None
+            return
 
         self.num_layers = len(self.model.model.layers)
         if self.mtp_state_dict is None:
@@ -273,6 +297,8 @@ class Merger:
         Main function pruning/merging experts in all MoE layers of the model.
         :return: merged model
         """
+        if self.backend is not None:
+            return self._fit_backend()
 
         total_experts = 0
         top_k = []
@@ -511,6 +537,89 @@ class Merger:
                   f'{np.min(top_k)}-{np.max(top_k)}\n',
                   flush=True)
 
+        return self.model
+
+    @torch.no_grad()
+    def _fit_backend(self):
+        """Merge experts for a model with a non-default MoE layout (via self.backend).
+
+        Reuses the same REAM core as the Qwen path -- saliency (reap/freq), pseudo_group
+        grouping, and self._merge (permutation-aligned saliency-weighted merge). Only the
+        I/O collection and router pruning are delegated to the backend, because those are
+        the only architecture-specific steps. Sequentiality (refresh hidden states after
+        each layer's merge) is implicit: the backend re-runs the real model forward each
+        layer, so already-merged earlier layers feed the correct states into later ones.
+        """
+        # backend runs the whole-model forward (not layer-streamed like the Qwen path),
+        # so the model must live on the compute device
+        self.model.to(self.device)
+        layers = self.backend.get_layers()
+        print(f'\nlayers={len(layers)} experts/layer={self.n_experts} top_k={self.top_k} '
+              f'-> merge to {self.merge_size}', flush=True)
+
+        for li, layer in enumerate(tqdm(layers, desc='REAM merge (backend)')):
+            E = self.backend.num_experts(layer)
+            if self.merge_size >= E:
+                print(f'layer {li}: k={self.merge_size} >= {E}, skipping', flush=True)
+                continue
+
+            acc = self.backend.collect(layer, self.batch, self.batch_size, self.saliency,
+                                       act_samples=max(1, 1024 * 32 // max(1, self.batch['input_ids'].shape[0] // self.batch_size)),
+                                       gated_sim=self.gated_sim, use_gate_output=self.use_gate_output)
+            gate_logits = (torch.cat(acc['gate']).view(-1, E) if self.use_gate_output else None)
+            expert_logits = acc['final']                          # (E,1,H)
+            expert_act = torch.cat(acc['hid_act'], dim=1)         # (E,<=BS,I)
+            saliency = acc['saliency']
+            zeros = saliency == 0
+            if zeros.any():
+                saliency[zeros] = min(0.5, saliency[saliency > 0].min().item())
+
+            expert_weights = None
+            if 'weight' in self.merging:
+                ew = experts_weight_matrix(layer.experts)
+                expert_weights = pca_reduce(normalize_rows(ew).flatten(0, 1), r=self.pca_dim)
+                expert_weights = expert_weights.reshape(E, -1, self.pca_dim)
+
+            cluster_lbl, centroid_inds = pseudo_group(saliency, expert_logits=expert_logits,
+                                                      k=self.merge_size, gate_logits=gate_logits,
+                                                      group_size=self.group_size)
+            groups = []
+            group_sizes_stat = {}
+            for j in range(self.merge_size):
+                group = list(map(int, np.where(cluster_lbl == j)[0]))
+                if centroid_inds is not None and len(group) > 1:
+                    group = list(sorted(group, key=lambda g: g not in centroid_inds))
+                groups.append(np.asarray(group))
+                group_sizes_stat[len(group)] = group_sizes_stat.get(len(group), 0) + 1
+
+            keep = sorted(int(g[0]) for g in groups)
+            keep_pos = {k: i for i, k in enumerate(keep)}
+            experts = layer.experts
+            new_gu = torch.empty(self.merge_size, *experts.gate_up_proj.shape[1:],
+                                dtype=experts.gate_up_proj.dtype)
+            new_dn = torch.empty(self.merge_size, *experts.down_proj.shape[1:],
+                                dtype=experts.down_proj.dtype)
+            for group in groups:
+                merged = self._merge(experts=experts, group=list(map(int, group)),
+                                     saliency=saliency, expert_weights=expert_weights,
+                                     expert_act=expert_act)
+                new_gu[keep_pos[int(group[0])]] = merged.gate_up_proj.data[0] \
+                    if merged.gate_up_proj.data.dim() == 3 else merged.gate_up_proj.data
+                new_dn[keep_pos[int(group[0])]] = merged.down_proj.data[0] \
+                    if merged.down_proj.data.dim() == 3 else merged.down_proj.data
+
+            experts.gate_up_proj = nn.Parameter(new_gu.to(self.device), requires_grad=False)
+            experts.down_proj = nn.Parameter(new_dn.to(self.device), requires_grad=False)
+            experts.num_experts = self.merge_size
+            self.backend.prune_router(layer, keep)
+            print(f'layer {li}: {E}->{self.merge_size} | grp sizes '
+                  f'{ {s: group_sizes_stat[s] for s in sorted(group_sizes_stat)} }', flush=True)
+
+        tcfg = self.model.config.get_text_config()
+        tcfg.num_experts = self.merge_size
+        if hasattr(self.model.config, 'num_experts'):
+            self.model.config.num_experts = self.merge_size
+        print(f'merge done; params now {self.model.num_parameters()/1e9:.2f}B', flush=True)
         return self.model
 
     @torch.no_grad()

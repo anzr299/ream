@@ -2,3 +2,8 @@ __pycache__/
 *.pyc
 *.pyo
 *.pyd
+
+# generated calibration batches (large binaries)
+data/paper_calib_*.pt
+data/gen_calib.log
+data/stale_oldtok/

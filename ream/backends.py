@@ -69,22 +69,40 @@ class GemmaBackend:
         return layer.experts.num_experts
 
     # ---- calibration -----------------------------------------------------------
+    # REAM paper Table 1 calibration recipe (https://...ream blog). Per-domain
+    # (n_sequences, max_tokens); proportions by total tokens are ~8% / 68% / 24%.
+    PAPER_CALIB = [
+        ("c4",   512, 128),
+        ("math", 1024, 512),
+        ("code", 512, 512),
+    ]
+
     def build_calib(self, tokenizer, calib_size, calib_seq, seed):
-        """Build a calibration batch with the model's own tokenizer (REAM's bundled qwen3
-        batches are wrong-tokenizer for Gemma). Mirrors the merger's dataset semantics by
-        using the same NuminaMath math slice the REAM default mix is dominated by."""
-        import datasets
-        texts = []
-        ds = datasets.load_dataset("AI-MO/NuminaMath-1.5", split="train", streaming=True)
-        for ex in ds:
-            s = ex.get("solution") or ""
-            if len(s) > 400:
-                texts.append(s)
-            if len(texts) >= calib_size:
-                break
-        enc = tokenizer(texts, return_tensors="pt", padding="max_length",
-                        truncation=True, max_length=calib_seq)
-        return {"input_ids": enc["input_ids"], "attention_mask": enc["attention_mask"]}
+        """Build calibration with the model's own tokenizer (REAM's bundled qwen3 .pt batches
+        are wrong-tokenizer for Gemma). Reproduces the REAM paper's Table 1 recipe by calling
+        REAM's own create_batch per domain (c4 512x128, math 1024x512, code 512x512) and
+        concatenating -- i.e. the 8/68/24 token mix the paper uses, NOT the repo-default
+        0/30/70 code-heavy mix. create_batch handles the same filtering/padding as the
+        bundled batches, just driven by the live tokenizer."""
+        from data.calibration_data import create_batch
+        if tokenizer.pad_token_id is None:
+            tokenizer.pad_token_id = tokenizer.eos_token_id
+        ids, masks = [], []
+        for dset, n_seq, seq_len in self.PAPER_CALIB:
+            print(f"[GemmaBackend] building calib '{dset}' {n_seq}x{seq_len} (live tokenizer)", flush=True)
+            b = create_batch(tokenizer, dset, n_seq, seq_len, seed=seed)
+            # pad each domain to the longest seq_len so they can be stacked into one batch
+            ids.append(b["input_ids"])
+            masks.append(b["attention_mask"])
+        max_len = max(t.shape[1] for t in ids)
+        def _pad(t, val):
+            return t if t.shape[1] == max_len else F.pad(t, (0, max_len - t.shape[1]), value=val)
+        input_ids = torch.cat([_pad(t, tokenizer.pad_token_id) for t in ids], dim=0)
+        attention_mask = torch.cat([_pad(m, 0) for m in masks], dim=0)
+        print(f"[GemmaBackend] paper-recipe calib batch {tuple(input_ids.shape)} "
+              f"({sum(t.shape[0] for t in ids)} seqs, mix c4/math/code by token "
+              f"~8/68/24)", flush=True)
+        return {"input_ids": input_ids, "attention_mask": attention_mask}
 
     # ---- collection ------------------------------------------------------------
     @torch.no_grad()

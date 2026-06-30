@@ -29,6 +29,7 @@ class Merger:
     def __init__(self,
                  model: nn.Module,
                  tokenizer=None,
+                 calib_batch_file: str = None,
                  mtp_state_dict: dict = None,
                  merge_size: int = 96,
                  grouping: str = 'ream',
@@ -114,7 +115,13 @@ class Merger:
             return (f'data/{dset_}_b{calibration_data_size}_'
                     f'seq{calibration_data_seq_len}_{tokenizer_name}_seed{seed}.pt')
 
-        if self.backend is not None:
+        if calib_batch_file is not None:
+            # load a pre-built calibration batch directly (e.g. the paper Table-1 mix built by
+            # build_paper_calib.py). Bypasses the bundled-file + mix_ratio path, which cannot
+            # express per-domain seq lengths (c4=128 vs math/code=512).
+            print(f'loading pre-built calib batch from {calib_batch_file}', flush=True)
+            batch = torch.load(calib_batch_file)
+        elif self.backend is not None:
             # backend builds its own calibration batch with the model's live tokenizer
             # (the bundled qwen3 .pt batches are wrong-tokenizer for other architectures)
             assert self.tokenizer is not None, 'backend models require passing tokenizer=...'

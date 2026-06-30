@@ -101,6 +101,12 @@ if __name__ == '__main__':
         type=str,
         help='path to the safe tensors file where MTP weights are stored')
     parser.add_argument(
+        '--calib_batch_file',
+        default=None,
+        type=str,
+        help='path to a pre-built calibration batch .pt (overrides --dataset/--mix_ratio; use '
+             'build_paper_calib.py to make the paper Table-1 8/68/24 mix with per-domain seq lengths)')
+    parser.add_argument(
         '--calibration_data_size',
         default=3072,
         type=int,
@@ -155,6 +161,7 @@ if __name__ == '__main__':
 
     merger = Merger(model,
                     tokenizer=tokenizer,
+                    calib_batch_file=args.calib_batch_file,
                     mtp_state_dict=mtp_state_dict,
                     merge_size=args.merge_size,
                     grouping=args.grouping,
